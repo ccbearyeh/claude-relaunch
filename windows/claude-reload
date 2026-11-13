@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# claude-reload for Windows: Claude Code's `!` and Bash tool run Git Bash, so this shim
+# hands off to claude-reload.ps1 next to it. See `claude-reload --help`.
+# No `exec`: MSYS exec ends this bash process, which breaks the Win32 parent chain
+# that claude-reload.ps1 walks up to find claude.exe.
+here=$(cd "$(dirname "$0")" && pwd -W)
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$here/claude-reload.ps1" "$@"

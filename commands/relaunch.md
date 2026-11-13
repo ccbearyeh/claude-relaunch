@@ -1,5 +1,5 @@
 ---
-description: Exit this session, relaunch it on the newest Claude Code, and resume the same conversation (herdr / Orca pane)
+description: Exit this session, relaunch it on the newest Claude Code, and resume the same conversation (herdr / Orca pane; Orca terminal on Windows)
 allowed-tools: Bash(claude-reload:*)
 disable-model-invocation: true
 ---

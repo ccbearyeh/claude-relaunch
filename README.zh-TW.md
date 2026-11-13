@@ -51,7 +51,7 @@ Claude Code 會在背景自動更新，但正在跑的 session 會一直用舊�
 
 ## 需求
 
-- **macOS。** 用 `sysctl(KERN_PROCARGS2)` 讀行程參數與環境變數，其餘靠 `ps` 和 `lsof`。不支援 Linux。
+- **macOS**（`bin/`；Windows 請看 [Windows](#windows)）。用 `sysctl(KERN_PROCARGS2)` 讀行程參數與環境變數，其餘靠 `ps` 和 `lsof`。不支援 Linux。
 - **PATH 上有 `python3`**（Homebrew、python.org 或 Xcode Command Line Tools 皆可）。只用標準函式庫，不必裝套件。
 - **Claude Code 是從互動式 shell 啟動的**（zsh、bash、fish…）。如果 `claude` 本身就是 pane 的主行程，
   結束它會把 pane 一起關掉，所以工具會拒絕執行。
@@ -99,7 +99,7 @@ pane  orca
 | `/relaunch` | 斜線指令。會花一個極短的模型回合（回覆「Relaunching…」）。模型不能自行觸發（`disable-model-invocation: true`）。 |
 | `! claude-reload` | 從 Claude Code 的 bash 模式做同一件事 —— 完全不經過模型。 |
 | `claude-reload --dry-run` | 只顯示會怎麼重開，什麼都不動。 |
-| `claude-relaunch [session-id]` | 後半段。pane 沒辦法被自動打字時自己輸入。不帶參數就取最近 30 分鐘內最新的一筆待重開紀錄。 |
+| `claude-relaunch [session-id]` | 只有 macOS。後半段。pane 沒辦法被自動打字時自己輸入。不帶參數就取最近 30 分鐘內最新的一筆待重開紀錄。 |
 
 ## 會保留什麼
 
@@ -130,12 +130,82 @@ helper 的每一步都記在 `~/.claude/reload/reload.log`。
 | `claude was not started from a shell` | 這個 pane 直接執行 `claude`。用 `/exit`，再 `claude --resume <session-id>`。 |
 | Orca 的 `orca terminal send` 記下 `provider: unsupported` 警告 | 無害 —— 文字一樣送得到。 |
 
+## Windows
+
+[`windows/`](windows) 裡有 PowerShell 移植版。它在 Windows 上的
+[Orca](https://github.com/stablyai/orca) 終端機裡做同樣的事，斜線指令也用同一個 `/relaunch` 檔案。
+
+**需求**
+
+- **Git for Windows。** Claude Code 的 `!` 和 Bash 工具都經過 Git Bash 執行，由它跑 `claude-reload` 這個 shim，
+  shim 再交給 `claude-reload.ps1`。
+- **Windows PowerShell 5.1**（Windows 10/11 與 Server 2016 以上內建），不必另外安裝。
+- **Claude Code 是從跑 PowerShell 或 cmd 的 Orca 終端機啟動的。** 不在 Orca 裡、或是背景 session
+  （由另一個 `claude.exe` 啟動的 `claude.exe`），工具會拒絕執行，並印出要手動執行的指令。
+
+**安裝**（在 Git Bash 裡）：
+
+```sh
+git clone https://github.com/ccbearyeh/claude-relaunch.git
+cd claude-relaunch
+
+# 1. 兩個檔案放在同一個目錄，而且要在 Git Bash 的 PATH 上
+#    （~/bin 通常就是 —— 用 echo $PATH 確認）：
+mkdir -p ~/bin
+cp windows/claude-reload windows/claude-reload.ps1 ~/bin/
+
+# 2. 斜線指令（和 macOS 同一個檔案）：
+mkdir -p ~/.claude/commands
+cp commands/relaunch.md ~/.claude/commands/
+```
+
+在 Orca 終端機裡的 Claude Code session 中確認：
+
+```
+! claude-reload --dry-run
+```
+
+```
+claude pid 4120 (shell powershell.exe pid 3968), session 9b1e4d2c-5a7f-4c3e-8d6b-2f0a1c3e5b7d
+run   claude --model sonnet --name 'my task' --resume 9b1e4d2c-5a7f-4c3e-8d6b-2f0a1c3e5b7d
+pane  orca terminal term_3c8f1a2b-…
+```
+
+**和 macOS 版的差別**
+
+Windows 沒有 SIGTERM，一個行程也讀不到另一個行程的環境變數。所以：
+
+- 結束 claude 的方式就跟你自己按一樣：helper 用 `orca terminal send` 在 pane 裡按兩次 Ctrl+C，
+  讓 Claude Code 自己正常關閉。
+- 沒有 `claude-relaunch` 這一步。helper 直接把 `claude <原參數> --resume <id>` 打進同一個 shell ——
+  那個 shell 還保有當初啟動 claude 時的環境變數，`claude` 也會像你親手輸入時一樣被解析。
+- 參數從行程的命令列（`Win32_Process`）讀出；保留／拿掉的規則和 `claude --help` 解析方式都和 macOS 版相同。
+- 狀態檔 `~/.claude/reload/<session-id>.json` 只有行程 id、Orca 終端機 handle 和命令列，沒有環境變數的值；
+  helper 一啟動就會刪掉它。每一步都記在 `~/.claude/reload/reload.log`。
+
+要改腳本的話，有三個 Windows 特有的細節：用 `$env:CLAUDE_PID` 找 claude，因為 Git Bash 會讓父行程鏈斷掉；
+兩個 Ctrl+C 位元組一次送出，因為每次呼叫 `orca.exe` 大約要一秒，比 Claude Code「連按兩次」的時間窗還長；
+指令不加 `--enter` 送出、再另外送一個 carriage return，因為加了 `--enter` 時，Orca 若還以為 pane 裡在跑 agent
+就會用 bracketed paste，cmd 會把 `[200~claude` 當成指令。
+
+| 症狀 | 處理 |
+|---|---|
+| `not in an Orca terminal` | 用 `/exit`，再執行訊息裡印出的 `claude … --resume …` 指令。 |
+| `this is a background claude session` | 它沒有自己的 pane，沒有地方可以重開。 |
+| log 寫 `claude still running after Ctrl+C` | 沒有重開任何東西。`/exit` 之後打 `claude --resume <session-id>`。 |
+
+已在 Windows Server 2019 上的 Orca 1.4.250 PowerShell 與 cmd 終端機中，以 Claude Code 2.1.323 實測
+（Windows PowerShell 5.1、Git for Windows 2.54）。`pwsh` 終端機會被接受，但還沒實測過。
+
 ## 檔案
 
 ```
 bin/claude-reload      前半段：記下 session、結束 claude、安排重開
 bin/claude-relaunch    後半段：用存下的參數 + 環境 + --resume 執行 claude
-commands/relaunch.md   /relaunch 斜線指令
+commands/relaunch.md   /relaunch 斜線指令（macOS 與 Windows 共用）
+
+windows/claude-reload      Git Bash shim，負責呼叫 claude-reload.ps1
+windows/claude-reload.ps1  Windows 版：整個重開流程（PowerShell 5.1）
 ```
 
 ## 授權
