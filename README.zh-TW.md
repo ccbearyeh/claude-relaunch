@@ -26,7 +26,9 @@ Claude Code 會在背景自動更新，但正在跑的 session 會一直用舊�
 - **同一段對話** —— 用確切的 session id 接回，不是「最近一個」（好幾個 pane 共用同一個目錄時那只是用猜的）。
 - **同樣的參數** —— 原封不動重放當初的命令列，只拿掉「選 session」和「帶 prompt」的部分。
 - **同樣的環境** —— 原行程的完整環境變數，一個 byte 都不差，所以 pane／IDE 整合和 Remote Control 都會回來。
-- **最新版** —— 原生安裝版透過 `~/.local/bin/claude` 重開，這個 symlink 永遠指向最新下載的版本。
+- **最新版** —— 重開之前會先跑 `claude update`。Claude Code 只在啟動時檢查新版，
+  少了這一步，重開就只是接上「那一瞬間剛好裝好的版本」，新 session 又會冒出
+  「Update installed · Restart to update」。
 
 ## 運作方式
 
@@ -42,10 +44,11 @@ Claude Code 會在背景自動更新，但正在跑的 session 會一直用舊�
   │
   ├─ helper                   脫離 claude 獨立執行，claude 結束後仍在
   │    對 claude 送 SIGTERM（正常關閉）→ 等 pane 的 shell 提示字元回來
-  │    → 在 pane 裡打入 `claude-relaunch <session-id>`（herdr 或 Orca）
+  │    → 在 pane 裡打入 `cd <cwd> ; claude-relaunch <session-id>`（herdr 或 Orca）
   │
   └─ claude-relaunch
-       讀取並刪除狀態檔，cd 回原工作目錄，用原本的環境變數 exec
+       讀取並刪除狀態檔，等原工作目錄出現並進入，跑 `claude update`，
+       再用原本的環境變數 exec
        claude <原參數> --resume <session-id>
 ```
 
@@ -128,6 +131,8 @@ helper 的每一步都記在 `~/.claude/reload/reload.log`。
 | claude 結束了但沒有重開 | 在 pane 裡打 `claude-relaunch`。看 log 了解為什麼沒辦法打字進 pane。 |
 | log 寫 `claude still running after 20s` | 沒有重開任何東西。`/exit` 之後打 `claude-relaunch`。 |
 | `claude was not started from a shell` | 這個 pane 直接執行 `claude`。用 `/exit`，再 `claude --resume <session-id>`。 |
+| claude 啟動時說 `The current directory no longer exists` | 工作目錄在網路分享上，而它被卸載又重新掛載，pane 的 shell 還握著已經失效的目錄 handle。手動修法是 `cd ..` 再 `cd -`；`/relaunch` 現在會自己做掉。 |
+| 重開幾秒後更新提示又出現 | 只會發生在比這版更舊的腳本上：`claude-relaunch` 現在會在 exec 前跑 `claude update`。 |
 | Orca 的 `orca terminal send` 記下 `provider: unsupported` 警告 | 無害 —— 文字一樣送得到。 |
 
 ## Windows
@@ -167,7 +172,7 @@ cp commands/relaunch.md ~/.claude/commands/
 
 ```
 claude pid 4120 (shell powershell.exe pid 3968), session 9b1e4d2c-5a7f-4c3e-8d6b-2f0a1c3e5b7d
-run   claude --model sonnet --name 'my task' --resume 9b1e4d2c-5a7f-4c3e-8d6b-2f0a1c3e5b7d
+run   claude update ; claude --model sonnet --name 'my task' --resume 9b1e4d2c-5a7f-4c3e-8d6b-2f0a1c3e5b7d
 pane  orca terminal term_3c8f1a2b-…
 ```
 
@@ -177,8 +182,11 @@ Windows 沒有 SIGTERM，一個行程也讀不到另一個行程的環境變數�
 
 - 結束 claude 的方式就跟你自己按一樣：helper 用 `orca terminal send` 在 pane 裡按兩次 Ctrl+C，
   讓 Claude Code 自己正常關閉。
-- 沒有 `claude-relaunch` 這一步。helper 直接把 `claude <原參數> --resume <id>` 打進同一個 shell ——
-  那個 shell 還保有當初啟動 claude 時的環境變數，`claude` 也會像你親手輸入時一樣被解析。
+- 沒有 `claude-relaunch` 這一步。helper 直接把 `claude update ; claude <原參數> --resume <id>`
+  打進同一個 shell —— 那個 shell 還保有當初啟動 claude 時的環境變數，`claude` 也會像你親手輸入時
+  一樣被解析。分隔符在 PowerShell 是 `;`、在 cmd 是 `&`，刻意不用 `&&`：就算更新失敗，session 也要回來。
+- 不像 macOS 版，Windows 這邊重開前「不」加 `cd`：Windows 的 shell 把工作目錄存成字串而不是目錄
+  handle，而 cmd.exe 根本不能用 UNC 路徑當目前目錄。
 - 參數從行程的命令列（`Win32_Process`）讀出；保留／拿掉的規則和 `claude --help` 解析方式都和 macOS 版相同。
 - 狀態檔 `~/.claude/reload/<session-id>.json` 只有行程 id、Orca 終端機 handle 和命令列，沒有環境變數的值；
   helper 一啟動就會刪掉它。每一步都記在 `~/.claude/reload/reload.log`。
@@ -195,7 +203,8 @@ Windows 沒有 SIGTERM，一個行程也讀不到另一個行程的環境變數�
 | log 寫 `claude still running after Ctrl+C` | 沒有重開任何東西。`/exit` 之後打 `claude --resume <session-id>`。 |
 
 已在 Windows Server 2019 上的 Orca 1.4.250 PowerShell 與 cmd 終端機中，以 Claude Code 2.1.323 實測
-（Windows PowerShell 5.1、Git for Windows 2.54）。`pwsh` 終端機會被接受，但還沒實測過。
+（Windows PowerShell 5.1、Git for Windows 2.54）；加上 `claude update` 之後又以 2.1.337 重測一次。
+`pwsh` 終端機會被接受，但還沒實測過。
 
 ## 檔案
 

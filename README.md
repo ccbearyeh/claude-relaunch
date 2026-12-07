@@ -32,8 +32,10 @@ settings, that is every session.
   session or carries a prompt.
 - **Same environment** — the original process's full environment, byte for byte, so
   pane / IDE integrations and Remote Control come back.
-- **Newest binary** — a native install is relaunched through `~/.local/bin/claude`,
-  which always points at the latest downloaded version.
+- **Newest binary** — `claude update` runs just before the relaunch. Claude Code only
+  looks for a new version at startup, so without that step a relaunch lands on whatever
+  was installed at that instant and the fresh session shows
+  "Update installed · Restart to update" all over again.
 
 ## How it works
 
@@ -49,10 +51,11 @@ settings, that is every session.
   │
   ├─ helper                   detached, survives claude's exit
   │    SIGTERM claude (graceful shutdown) → wait for the pane's shell prompt
-  │    → type `claude-relaunch <session-id>` into the pane (herdr or Orca)
+  │    → type `cd <cwd> ; claude-relaunch <session-id>` into the pane (herdr or Orca)
   │
   └─ claude-relaunch
-       reads and deletes the state file, cd's to the original cwd, and execs
+       reads and deletes the state file, waits for the original cwd to exist and enters
+       it, runs `claude update`, then execs
        claude <original flags> --resume <session-id>  with the original environment
 ```
 
@@ -143,6 +146,8 @@ Everything the helper does is logged to `~/.claude/reload/reload.log`.
 | Claude exited but did not come back | Type `claude-relaunch` in the pane. Check the log for why the pane could not be typed into. |
 | Log says `claude still running after 20s` | Nothing was relaunched. `/exit`, then `claude-relaunch`. |
 | `claude was not started from a shell` | The pane runs `claude` directly. Use `/exit`, then `claude --resume <session-id>`. |
+| `The current directory no longer exists` when claude starts | The working tree sits on a network share that was unmounted and remounted, so the pane's shell holds a dead directory handle. `cd ..` then `cd -` repairs it by hand; `/relaunch` now does it for you. |
+| The update banner is back seconds after a relaunch | Only with scripts older than this: `claude-relaunch` now runs `claude update` before the exec. |
 | Orca logs a `provider: unsupported` warning from `orca terminal send` | Harmless — the text is still delivered. |
 
 ## Windows
@@ -184,7 +189,7 @@ Check it from a Claude Code session in an Orca terminal:
 
 ```
 claude pid 4120 (shell powershell.exe pid 3968), session 9b1e4d2c-5a7f-4c3e-8d6b-2f0a1c3e5b7d
-run   claude --model sonnet --name 'my task' --resume 9b1e4d2c-5a7f-4c3e-8d6b-2f0a1c3e5b7d
+run   claude update ; claude --model sonnet --name 'my task' --resume 9b1e4d2c-5a7f-4c3e-8d6b-2f0a1c3e5b7d
 pane  orca terminal term_3c8f1a2b-…
 ```
 
@@ -194,9 +199,14 @@ Windows has no SIGTERM, and one process cannot read another's environment. So:
 
 - claude is stopped the way you would stop it: the helper presses Ctrl+C twice in the
   pane with `orca terminal send`, and Claude Code shuts down by itself.
-- There is no `claude-relaunch` step. The helper types `claude <original flags> --resume <id>`
-  straight into the same shell, which still has the environment it launched claude with,
-  and `claude` resolves there exactly as if you typed it.
+- There is no `claude-relaunch` step. The helper types
+  `claude update ; claude <original flags> --resume <id>` straight into the same shell,
+  which still has the environment it launched claude with, and `claude` resolves there
+  exactly as if you typed it. The separator is `;` in PowerShell and `&` in cmd - never
+  `&&`, so the session still comes back when the update fails.
+- No `cd` before the relaunch, unlike macOS: Windows shells keep the working directory as
+  a string rather than a directory handle, and cmd.exe cannot hold a UNC path as its
+  current directory at all.
 - The flags come from the process command line (`Win32_Process`); which ones are kept or
   dropped follows the same rules and the same `claude --help` parsing as on macOS.
 - The state file `~/.claude/reload/<session-id>.json` holds process ids, the Orca terminal
@@ -217,8 +227,8 @@ thinks runs an agent, and cmd would run `[200~claude`.
 | Log says `claude still running after Ctrl+C` | Nothing was relaunched. `/exit`, then `claude --resume <session-id>`. |
 
 Tested live with Claude Code 2.1.323 in Orca 1.4.250 PowerShell and cmd terminals on
-Windows Server 2019 (Windows PowerShell 5.1, Git for Windows 2.54). `pwsh` terminals are
-accepted but untested.
+Windows Server 2019 (Windows PowerShell 5.1, Git for Windows 2.54), and again with 2.1.337
+after the `claude update` change. `pwsh` terminals are accepted but untested.
 
 ## Files
 

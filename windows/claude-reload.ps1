@@ -14,9 +14,12 @@ How it works
   2. Writes ~/.claude/reload/<session-id>.json and starts a hidden helper.
   3. The helper presses Ctrl+C in the pane (orca terminal send) until claude exits by
      itself - Windows has no SIGTERM, and a hard kill would skip claude's shutdown - then
-     types `claude <original flags> --resume <session-id>` into the same shell. That
-     shell still has the original environment, so Orca integrations and Remote Control
-     come back.
+     types `claude update ; claude <original flags> --resume <session-id>` into the same
+     shell. That shell still has the original environment, so Orca integrations and
+     Remote Control come back. The `claude update` is not optional: Claude Code only
+     looks for a new version at startup, so without it the relaunch lands on whatever
+     was installed at that instant and the fresh session shows
+     "Update installed - Restart to update" all over again.
 
 Needs an Orca terminal ($env:ORCA_TERMINAL_HANDLE). Elsewhere: /exit, then
 `claude --resume <session-id>`.
@@ -231,7 +234,17 @@ $specs  = Get-OptionSpecs $(if (Test-Path -LiteralPath $Native) { $Native } else
 $rest   = if ($argv.Count -gt 1) { $argv[1..($argv.Count - 1)] } else { @() }
 $keep   = Get-CleanArgs $rest $specs
 $isCmd  = $shell.Name -ieq 'cmd.exe'
-$cmd    = ((@('claude') + @($keep | ForEach-Object { ConvertTo-ShellArg $_ $isCmd }) + @('--resume', $sid)) -join ' ')
+$relaunch = ((@('claude') + @($keep | ForEach-Object { ConvertTo-ShellArg $_ $isCmd }) + @('--resume', $sid)) -join ' ')
+# Update before relaunching: Claude Code only looks for a new version at startup, so a
+# bare relaunch lands on the binary installed at that instant and the fresh session then
+# finds a newer one and shows "Update installed - Restart to update" again. Running it in
+# the pane keeps the download visible. Separator ';' in PowerShell, '&' in cmd - never
+# '&&': the session must come back even when the update fails.
+# No `cd` here, unlike the POSIX version - Windows shells hold the cwd as a string rather
+# than a directory handle, and cmd.exe cannot have a UNC path as its current directory.
+$cmd    = $(if (Test-Path -LiteralPath $Native) {
+    'claude update' + $(if ($isCmd) { ' & ' } else { ' ; ' }) + $relaunch
+} else { $relaunch })
 $handle = $env:ORCA_TERMINAL_HANDLE
 $orca   = Find-Orca
 

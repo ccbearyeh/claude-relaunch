@@ -13,10 +13,15 @@ How it works
   2. Writes that to ~/.claude/reload/<session-id>.json (mode 600 — the launch env can
      hold Orca hook tokens; claude-relaunch deletes the file as soon as it reads it).
   3. Detaches a helper, which sends claude SIGTERM (graceful shutdown), waits for the
-     pane's shell to get the terminal back, then types `claude-relaunch <id>` into the
-     pane — via `herdr pane run` in herdr, `orca terminal send` in Orca.
-  4. claude-relaunch execs `~/.local/bin/claude <original flags> --resume <id>` with the
-     original environment, so Orca/herdr integrations and Remote Control come back.
+     pane's shell to get the terminal back, then types `cd <cwd> ; claude-relaunch <id>`
+     into the pane — via `herdr pane run` in herdr, `orca terminal send` in Orca. The
+     `cd` is not decoration: the pane's shell holds its own directory handle, and when
+     the SMB share under it is remounted that handle is dead, so everything it starts
+     there dies with "The current directory no longer exists".
+  4. claude-relaunch waits for that directory, runs `claude update` (Claude Code only
+     checks for a new version at startup), then execs `~/.local/bin/claude <original
+     flags> --resume <id>` with the original environment, so Orca/herdr integrations
+     and Remote Control come back.
 
 Outside herdr/Orca it still exits claude; type `claude-relaunch` yourself afterwards.
 Flags: --dry-run  show what would happen, change nothing.   -h, --help  this text.
@@ -26,6 +31,7 @@ import ctypes
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import struct
@@ -123,12 +129,20 @@ def session_id_for(pid):
     die(f'cannot tell which session pid {pid} is running')
 
 
-def cwd_of(pid):
+def cwd_of(pid, env):
+    """lsof prints no cwd row at all when the directory handle is dead — which is exactly
+    the session this relaunch has to rescue (the share under it was unmounted and
+    remounted, so the old vnode is gone). Fall back to PWD from the launch environment:
+    it is a plain path string, so a remount cannot invalidate it."""
     r = subprocess.run(['lsof', '-a', '-p', str(pid), '-d', 'cwd', '-Fn'], capture_output=True, text=True)
     for line in r.stdout.splitlines():
         if line.startswith('n'):
             return line[1:]
-    die(f'cannot read the working directory of pid {pid}')
+    pwd = env.get('PWD')
+    if pwd:
+        log(f'pid {pid}: cwd handle is dead (remounted share?) — falling back to PWD {pwd}')
+        return pwd
+    die(f'cannot read the working directory of pid {pid}, and its launch environment has no PWD')
 
 
 def option_specs(claude):
@@ -208,7 +222,7 @@ def alive(pid):
         return True
 
 
-def helper(claude_pid, shell_pid, sid, send):
+def helper(claude_pid, shell_pid, sid, send, cwd):
     """Runs detached: stop claude, wait for the shell prompt, type the relaunch."""
     time.sleep(1.5)                                 # let claude render this command's output
     log(f'{sid}: SIGTERM claude pid {claude_pid}')
@@ -229,7 +243,12 @@ def helper(claude_pid, shell_pid, sid, send):
     if send is None:
         log(f'{sid}: no herdr/Orca pane — user must type `claude-relaunch`')
         return
-    r = subprocess.run(send(f'claude-relaunch {sid}'), capture_output=True, text=True)
+    # Re-enter the directory by path first: the shell's own handle is stale after an SMB
+    # remount, and anything it starts there would die with "The current directory no
+    # longer exists". `;` not `&&` — if the share is still away, let claude-relaunch run
+    # and print the reason (it waits for the remount).
+    line = f'cd -- {shlex.quote(cwd)} ; claude-relaunch {sid}'
+    r = subprocess.run(send(line), capture_output=True, text=True)
     log(f'{sid}: typed relaunch, exit {r.returncode} {(r.stdout + r.stderr).strip()[:300]}')
 
 
@@ -245,7 +264,7 @@ def main():
     claude_pid = find_claude_pid()
     exe, argv, env = procargs(claude_pid)
     sid = session_id_for(claude_pid)
-    cwd = cwd_of(claude_pid)
+    cwd = cwd_of(claude_pid, env)
     shell_pid = int(ps_field(claude_pid, 'ppid') or 0)
     shell = os.path.basename(ps_field(shell_pid, 'comm')).lstrip('-')
     if shell not in SHELLS:
@@ -263,6 +282,7 @@ def main():
         print(f'run   {new_exe} {" ".join(args)} --resume {sid}')
         print(f'env   {len(env)} vars from the original launch (values not shown)')
         print(f'pane  {via or "none — you would type claude-relaunch yourself"}')
+        print(f'type  cd -- {shlex.quote(cwd)} ; claude-relaunch {sid}')
         return
 
     os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
@@ -283,7 +303,7 @@ def main():
         os.dup2(devnull, fd)
     os.closerange(3, 256)
     try:
-        helper(claude_pid, shell_pid, sid, send)
+        helper(claude_pid, shell_pid, sid, send, cwd)
     except Exception as e:                          # noqa: BLE001 — log anything, never raise
         log(f'{sid}: helper error {e!r}')
     os._exit(0)

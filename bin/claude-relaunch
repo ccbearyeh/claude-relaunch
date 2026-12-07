@@ -4,14 +4,63 @@
 Reads ~/.claude/reload/<session-id>.json (written by claude-reload), deletes it, and execs
 claude with the original flags + environment plus `--resume <session-id>`, in the original
 working directory. Without an argument it picks the newest state file from the last 30 min.
+
+Before the exec it does two things the plain exec used to get wrong:
+  * waits (bounded) for the original directory to exist, because a working tree on a
+    network share can be unmounted and remounted under the session;
+  * runs `claude update`, because Claude Code only looks for a new version at startup —
+    without this the relaunch lands on whatever ~/.local/bin/claude pointed at a second
+    ago and then shows "Update installed · Restart to update" all over again.
 """
 import glob
 import json
 import os
+import subprocess
 import sys
 import time
 
-STATE_DIR = os.path.join(os.path.expanduser('~'), '.claude', 'reload')
+HOME = os.path.expanduser('~')
+STATE_DIR = os.path.join(HOME, '.claude', 'reload')
+NATIVE = os.path.join(HOME, '.local', 'bin', 'claude')
+CWD_TIMEOUT = 120                                    # s to wait for a remount
+UPDATE_TIMEOUT = 300                                 # s for `claude update` (~400 MB binary)
+
+
+def say(msg):
+    print(f'claude-relaunch: {msg}', flush=True)
+
+
+def wait_for_cwd(cwd):
+    """A dropped network share leaves every process in it holding a dead directory handle;
+    the symptom is claude refusing to start with "The current directory no longer exists".
+    chdir() by absolute path re-resolves onto the new mount — but only once it is back,
+    and an automounter typically retries on an interval, so wait for it."""
+    if os.path.isdir(cwd):
+        return True
+    say(f'{cwd} is not there — share unmounted? waiting up to {CWD_TIMEOUT}s')
+    deadline = time.time() + CWD_TIMEOUT
+    while time.time() < deadline:
+        time.sleep(2)
+        if os.path.isdir(cwd):
+            say('directory is back')
+            return True
+    return False
+
+
+def install_updates(exe):
+    """Install a pending update *before* the exec, so the new session starts on the newest
+    version instead of being told to restart again a few seconds later."""
+    if exe != NATIVE:
+        return                                       # brew/other install: not ours to update
+    say('checking for a newer version…')
+    try:
+        r = subprocess.run([exe, 'update'], capture_output=True, text=True,
+                           timeout=UPDATE_TIMEOUT)
+        last = [ln for ln in (r.stdout + r.stderr).splitlines() if ln.strip()]
+        if last:
+            say(last[-1].strip())
+    except (OSError, subprocess.SubprocessError) as e:
+        say(f'update check skipped ({e.__class__.__name__})')
 
 
 def main():
@@ -32,7 +81,18 @@ def main():
     except OSError:
         sys.exit(f'claude-relaunch: no pending relaunch at {path}')
     os.unlink(path)                                  # holds launch env (tokens) — single use
-    os.chdir(st['cwd'])
+
+    cwd = st['cwd']
+    if not wait_for_cwd(cwd):
+        sys.exit(f'claude-relaunch: {cwd} never came back. Remount it, then run:\n'
+                 f'  cd {cwd!r} && claude --resume {st["session_id"]}')
+    try:
+        os.chdir(cwd)                                # absolute path → fresh vnode
+    except OSError as e:
+        sys.exit(f'claude-relaunch: cannot enter {cwd} ({e.strerror}). Then run:\n'
+                 f'  claude --resume {st["session_id"]}')
+
+    install_updates(st['exe'])                       # after the chdir: `claude update` needs a live cwd
     argv = [st['argv0']] + st['args'] + ['--resume', st['session_id']]
     os.execve(st['exe'], argv, st['env'])
 
